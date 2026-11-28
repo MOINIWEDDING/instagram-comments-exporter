@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { extractShortcode, fetchCommentsChunk, fetchRepliesForParents } from "@/lib/instagram";
 import type { CommentsChunkResponse, RepliesChunkResponse } from "@/lib/types";
+import { openScraperSession, SCRAPER_COOKIE } from "@/lib/ig-session";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -25,6 +26,9 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Envía la URL del video en 'url'." }, { status: 400 });
   }
 
+  // Sesión pegada en la app (si hay); si no, se usa IG_SESSIONID de las variables de entorno.
+  const sessionOverride = openScraperSession(req.cookies.get(SCRAPER_COOKIE)?.value);
+
   const shortcode = extractShortcode(url);
   if (!shortcode) {
     const response: CommentsChunkResponse = {
@@ -46,7 +50,8 @@ export async function POST(req: NextRequest) {
         url,
         shortcode,
         parents,
-        Date.now() + TIME_BUDGET_MS
+        Date.now() + TIME_BUDGET_MS,
+        sessionOverride
       );
       return NextResponse.json(response);
     } catch (err) {
@@ -61,7 +66,7 @@ export async function POST(req: NextRequest) {
   }
 
   try {
-    const outcome = await fetchCommentsChunk(url, shortcode, cursor, Date.now() + TIME_BUDGET_MS);
+    const outcome = await fetchCommentsChunk(url, shortcode, cursor, Date.now() + TIME_BUDGET_MS, sessionOverride);
     const response: CommentsChunkResponse = { shortcode, ...outcome };
     return NextResponse.json(response);
   } catch (err) {
