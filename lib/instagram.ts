@@ -31,11 +31,25 @@ export function shortcodeToMediaId(shortcode: string): string {
   return mediaId.toString();
 }
 
+/**
+ * Limpia un valor de cookie pegado en las variables de entorno: espacios, saltos de línea, comillas
+ * o el nombre de la cookie delante ("sessionid=...") hacen que el pedido falle antes de salir.
+ */
+function cleanCookieValue(raw: string | undefined, name: string): string | undefined {
+  if (!raw) return undefined;
+  let value = raw.trim().replace(/^["']|["']$/g, "").replace(/\s+/g, "");
+  if (value.toLowerCase().startsWith(`${name}=`)) value = value.slice(name.length + 1);
+  value = value.replace(/;$/, "");
+  // En un encabezado HTTP solo valen caracteres ASCII visibles.
+  value = value.replace(/[^\x21-\x7e]/g, "");
+  return value || undefined;
+}
+
 function buildSession(): { cookie: string; csrfToken: string } | null {
-  const sessionId = process.env.IG_SESSIONID;
+  const sessionId = cleanCookieValue(process.env.IG_SESSIONID, "sessionid");
   if (!sessionId) return null;
-  const dsUserId = process.env.IG_DS_USER_ID;
-  const csrfToken = process.env.IG_CSRFTOKEN ?? "missing";
+  const dsUserId = cleanCookieValue(process.env.IG_DS_USER_ID, "ds_user_id");
+  const csrfToken = cleanCookieValue(process.env.IG_CSRFTOKEN, "csrftoken") ?? "missing";
   const parts = [`sessionid=${sessionId}`];
   if (dsUserId) parts.push(`ds_user_id=${dsUserId}`);
   parts.push(`csrftoken=${csrfToken}`);
@@ -79,10 +93,17 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 function describeNetworkError(err: unknown): string {
   const cause = (err as { cause?: { code?: string; message?: string } } | null)?.cause;
   const code = cause?.code ?? (err instanceof Error && err.name === "TimeoutError" ? "TIMEOUT" : undefined);
+  const detail = [code, cause?.message ?? (err instanceof Error && err.message !== "fetch failed" ? err.message : null)]
+    .filter(Boolean)
+    .join(": ")
+    .slice(0, 200);
+  if (!code && /header/i.test(detail)) {
+    return `No se pudo enviar el pedido a Instagram: el valor de IG_SESSIONID, IG_DS_USER_ID o IG_CSRFTOKEN en las variables de entorno tiene caracteres inválidos. Copialo de nuevo sin espacios ni comillas. (detalle: ${detail})`;
+  }
   return (
     "No se pudo conectar con Instagram: la conexión se cortó o no respondió, incluso después de reintentar. " +
     "Suele ser un bloqueo temporal de Instagram a las conexiones desde servidores: esperá unos minutos y volvé a intentar." +
-    (code ? ` (código: ${code})` : "")
+    (detail ? ` (detalle: ${detail})` : "")
   );
 }
 
