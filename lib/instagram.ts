@@ -75,23 +75,45 @@ function igHeaders(shortcode: string, cookie: string, csrfToken: string): Header
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Explica un error de red al conectar con Instagram, con el código técnico para diagnosticarlo. */
+function describeNetworkError(err: unknown): string {
+  const cause = (err as { cause?: { code?: string; message?: string } } | null)?.cause;
+  const code = cause?.code ?? (err instanceof Error && err.name === "TimeoutError" ? "TIMEOUT" : undefined);
+  return (
+    "No se pudo conectar con Instagram: la conexión se cortó o no respondió, incluso después de reintentar. " +
+    "Suele ser un bloqueo temporal de Instagram a las conexiones desde servidores: esperá unos minutos y volvé a intentar." +
+    (code ? ` (código: ${code})` : "")
+  );
+}
+
 async function igApiFetch(
   url: string,
   shortcode: string,
   cookie: string,
   csrfToken: string
 ): Promise<any> {
-  // Instagram a veces limita (429) o falla (5xx) por un momento: se reintenta con espera.
+  // Instagram a veces limita (429), falla (5xx) o corta la conexión por un momento: se reintenta
+  // con espera creciente.
   let res: Response | null = null;
+  let networkError: unknown = null;
   for (const wait of [0, 2_000, 5_000]) {
     if (wait) await sleep(wait);
-    res = await fetch(url, {
-      headers: igHeaders(shortcode, cookie, csrfToken),
-      cache: "no-store",
-    });
+    try {
+      res = await fetch(url, {
+        headers: igHeaders(shortcode, cookie, csrfToken),
+        cache: "no-store",
+        signal: AbortSignal.timeout(12_000),
+      });
+      networkError = null;
+    } catch (err) {
+      // Error de red ("fetch failed"): conexión cortada, rechazada o sin respuesta.
+      networkError = err;
+      res = null;
+      continue;
+    }
     if (res.status !== 429 && res.status < 500) break;
   }
-  if (!res) throw new Error("No se pudo contactar a Instagram.");
+  if (!res) throw new Error(describeNetworkError(networkError));
 
   if (res.status === 401 || res.status === 403) {
     throw new InstagramAuthRequiredError(
