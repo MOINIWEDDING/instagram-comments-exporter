@@ -73,16 +73,47 @@ function igHeaders(shortcode: string, cookie: string, csrfToken: string): Header
   };
 }
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Explica un error de red al conectar con Instagram, con el código técnico para diagnosticarlo. */
+function describeNetworkError(err: unknown): string {
+  const cause = (err as { cause?: { code?: string; message?: string } } | null)?.cause;
+  const code = cause?.code ?? (err instanceof Error && err.name === "TimeoutError" ? "TIMEOUT" : undefined);
+  return (
+    "No se pudo conectar con Instagram: la conexión se cortó o no respondió, incluso después de reintentar. " +
+    "Suele ser un bloqueo temporal de Instagram a las conexiones desde servidores: esperá unos minutos y volvé a intentar." +
+    (code ? ` (código: ${code})` : "")
+  );
+}
+
 async function igApiFetch(
   url: string,
   shortcode: string,
   cookie: string,
   csrfToken: string
 ): Promise<any> {
-  const res = await fetch(url, {
-    headers: igHeaders(shortcode, cookie, csrfToken),
-    cache: "no-store",
-  });
+  // Instagram a veces limita (429), falla (5xx) o corta la conexión por un momento: se reintenta
+  // con espera creciente.
+  let res: Response | null = null;
+  let networkError: unknown = null;
+  for (const wait of [0, 2_000, 5_000]) {
+    if (wait) await sleep(wait);
+    try {
+      res = await fetch(url, {
+        headers: igHeaders(shortcode, cookie, csrfToken),
+        cache: "no-store",
+        signal: AbortSignal.timeout(12_000),
+      });
+      networkError = null;
+    } catch (err) {
+      // Error de red ("fetch failed"): conexión cortada, rechazada o sin respuesta.
+      networkError = err;
+      res = null;
+      continue;
+    }
+    if (res.status !== 429 && res.status < 500) break;
+  }
+  if (!res) throw new Error(describeNetworkError(networkError));
 
   if (res.status === 401 || res.status === 403) {
     throw new InstagramAuthRequiredError(
@@ -111,27 +142,69 @@ async function igApiFetch(
   return data;
 }
 
+/**
+ * Instagram pagina los comentarios en dos direcciones desde la primera página: `min_id` lleva a
+ * los más nuevos ("headload") y `max_id` a los más antiguos. Hay que recorrer ambas para no
+ * perder comentarios. El cursor guarda las dos direcciones pendientes.
+ */
+interface PageCursor {
+  min: string | null;
+  max: string | null;
+}
+
+function encodeCursor(cursor: PageCursor): string | null {
+  return cursor.min || cursor.max ? JSON.stringify(cursor) : null;
+}
+
+function decodeCursor(raw: string | null): PageCursor | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return { min: parsed.min ?? null, max: parsed.max ?? null };
+  } catch {
+    return { min: raw, max: null };
+  }
+}
+
 async function fetchCommentsPageAuthenticated(
   shortcode: string,
   mediaId: string,
   cookie: string,
   csrfToken: string,
-  minId: string | undefined
-): Promise<{ comments: PrivateApiComment[]; nextMinId: string | null; hasMore: boolean }> {
+  cursor: PageCursor | null
+): Promise<{ comments: PrivateApiComment[]; cursor: PageCursor; reportedCount: number | null }> {
   const url = new URL(`https://www.instagram.com/api/v1/media/${mediaId}/comments/`);
   url.searchParams.set("can_support_threading", "true");
   url.searchParams.set("permalink_enabled", "false");
-  if (minId) url.searchParams.set("min_id", minId);
+  const direction: "first" | "min" | "max" = !cursor ? "first" : cursor.min ? "min" : "max";
+  if (direction === "min") url.searchParams.set("min_id", cursor!.min!);
+  if (direction === "max") url.searchParams.set("max_id", cursor!.max!);
 
   const data = await igApiFetch(url.toString(), shortcode, cookie, csrfToken);
 
   const comments: PrivateApiComment[] = data.comments ?? [];
-  const nextMinId: string | null = data.next_min_id ?? null;
-  const hasMore: boolean = Boolean(data.has_more_headload_comments ?? data.has_more_comments ?? nextMinId);
+  const nextMin: string | null =
+    (data.has_more_headload_comments ?? Boolean(data.next_min_id)) && data.next_min_id ? String(data.next_min_id) : null;
+  const nextMax: string | null =
+    (data.has_more_comments ?? Boolean(data.next_max_id)) && data.next_max_id ? String(data.next_max_id) : null;
+  const reportedCount = typeof data.comment_count === "number" ? data.comment_count : null;
 
-  return { comments, nextMinId, hasMore };
+  // Solo avanza la dirección que se pidió; la otra queda pendiente como estaba.
+  const next: PageCursor =
+    direction === "first"
+      ? { min: nextMin, max: nextMax }
+      : direction === "min"
+        ? { min: nextMin, max: cursor!.max }
+        : { min: null, max: nextMax };
+
+  return { comments, cursor: next, reportedCount };
 }
 
+/**
+ * Trae todas las respuestas de un comentario. Igual que los comentarios, las respuestas se
+ * paginan en dos direcciones (más antiguas con `max_id` y más nuevas con `min_id`); se recorren
+ * ambas. `complete` es false si se cortó por tiempo y hay que volver a pedirlas.
+ */
 async function fetchAllReplies(
   shortcode: string,
   mediaId: string,
@@ -139,27 +212,92 @@ async function fetchAllReplies(
   cookie: string,
   csrfToken: string,
   deadlineMs: number
-): Promise<PrivateApiComment[]> {
+): Promise<{ replies: PrivateApiComment[]; complete: boolean }> {
   const collected: PrivateApiComment[] = [];
-  let cursor: string | undefined;
+  let tail: string | null = null;
+  let head: string | null = null;
+  let first = true;
 
-  while (Date.now() < deadlineMs) {
+  while (first || tail || head) {
+    if (Date.now() + 3_000 > deadlineMs) return { replies: collected, complete: false };
     const url = new URL(
       `https://www.instagram.com/api/v1/media/${mediaId}/comments/${commentId}/child_comments/`
     );
-    if (cursor) url.searchParams.set("max_id", cursor);
+    const direction = first ? "first" : tail ? "tail" : "head";
+    if (direction === "tail") url.searchParams.set("max_id", tail!);
+    if (direction === "head") url.searchParams.set("min_id", head!);
 
     const data = await igApiFetch(url.toString(), shortcode, cookie, csrfToken);
-    const children: PrivateApiComment[] = data.child_comments ?? [];
-    collected.push(...children);
+    collected.push(...((data.child_comments ?? []) as PrivateApiComment[]));
 
-    const hasMore = Boolean(data.has_more_tail_child_comments);
-    const nextCursor: string | undefined = data.next_max_child_cursor;
-    if (!hasMore || !nextCursor) break;
-    cursor = nextCursor;
+    const nextTail = data.has_more_tail_child_comments && data.next_max_child_cursor ? String(data.next_max_child_cursor) : null;
+    const nextHead = data.has_more_head_child_comments && data.next_min_child_cursor ? String(data.next_min_child_cursor) : null;
+    if (direction === "first") {
+      tail = nextTail;
+      head = nextHead;
+    } else if (direction === "tail") {
+      tail = nextTail;
+    } else {
+      head = nextHead;
+    }
+    first = false;
   }
 
-  return collected;
+  return { replies: collected, complete: true };
+}
+
+export interface RepliesOutcome {
+  comments: CommentItem[];
+  /** Comentarios cuyas respuestas se empezaron a leer pero no se terminaron (tiempo o error pasajero). */
+  unfinished: string[];
+  /** Comentarios que no se llegaron a empezar por falta de tiempo. */
+  skipped: string[];
+  error?: string;
+}
+
+/** Trae las respuestas completas de varios comentarios, hasta agotar el tiempo disponible. */
+export async function fetchRepliesForParents(
+  videoUrl: string,
+  shortcode: string,
+  parentIds: string[],
+  deadlineMs: number
+): Promise<RepliesOutcome> {
+  const session = buildSession();
+  if (!session) {
+    return { comments: [], unfinished: [], skipped: [], error: "Falta IG_SESSIONID para leer respuestas." };
+  }
+  const mediaId = shortcodeToMediaId(shortcode);
+  const collected: PrivateApiComment[] = [];
+  const unfinished: string[] = [];
+  const skipped: string[] = [];
+  let error: string | undefined;
+
+  for (const [i, parentId] of parentIds.entries()) {
+    if (Date.now() + 4_000 > deadlineMs) {
+      skipped.push(...parentIds.slice(i));
+      break;
+    }
+    try {
+      const { replies, complete } = await fetchAllReplies(
+        shortcode,
+        mediaId,
+        parentId,
+        session.cookie,
+        session.csrfToken,
+        deadlineMs
+      );
+      collected.push(...replies.map((r) => ({ ...r, parent_comment_id: r.parent_comment_id ?? parentId })));
+      if (!complete) unfinished.push(parentId);
+    } catch (err) {
+      if (err instanceof InstagramAuthRequiredError) {
+        return { comments: mapComments(videoUrl, shortcode, collected), unfinished: [], skipped: [], error: err.message };
+      }
+      error = err instanceof Error ? err.message : "Error al leer respuestas.";
+      unfinished.push(parentId);
+    }
+  }
+
+  return { comments: mapComments(videoUrl, shortcode, collected), unfinished, skipped, error };
 }
 
 async function fetchAnonymous(shortcode: string): Promise<PrivateApiComment[] | null> {
@@ -195,103 +333,128 @@ async function fetchAnonymous(shortcode: string): Promise<PrivateApiComment[] | 
   }
 }
 
-async function attachReplies(
-  shortcode: string,
-  mediaId: string,
-  topLevel: PrivateApiComment[],
-  session: { cookie: string; csrfToken: string },
-  deadlineMs: number
-): Promise<PrivateApiComment[]> {
-  const result: PrivateApiComment[] = [];
-
+/**
+ * Agrega a cada comentario las respuestas de vista previa que ya vienen en la página, y anota
+ * cuáles tienen más respuestas para pedirlas aparte (ver fetchRepliesForParents).
+ */
+function withPreviewReplies(topLevel: PrivateApiComment[]): {
+  comments: PrivateApiComment[];
+  pendingReplies: string[];
+  expectedReplies: number;
+} {
+  const comments: PrivateApiComment[] = [];
+  const pendingReplies: string[] = [];
+  let expectedReplies = 0;
   for (const comment of topLevel) {
-    result.push(comment);
-
-    const previewReplies = comment.preview_child_comments ?? [];
+    comments.push(comment);
+    const preview = (comment.preview_child_comments ?? []).map((r) => ({
+      ...r,
+      parent_comment_id: r.parent_comment_id ?? comment.pk,
+    }));
+    comments.push(...preview);
     const childCount = comment.child_comment_count ?? 0;
-    if (childCount === 0) continue;
-
-    if (childCount > previewReplies.length && Date.now() < deadlineMs) {
-      try {
-        const fullReplies = await fetchAllReplies(
-          shortcode,
-          mediaId,
-          String(comment.pk),
-          session.cookie,
-          session.csrfToken,
-          deadlineMs
-        );
-        result.push(...(fullReplies.length > 0 ? fullReplies : previewReplies));
-        continue;
-      } catch {
-        // Fall through to preview replies below.
-      }
-    }
-
-    result.push(...previewReplies);
+    expectedReplies += childCount;
+    if (childCount > preview.length) pendingReplies.push(String(comment.pk));
   }
-
-  return result;
+  return { comments, pendingReplies, expectedReplies };
 }
 
-export interface CommentFetchOutcome {
+export interface CommentChunkOutcome {
   comments: CommentItem[];
   mode: "authenticated" | "anonymous" | "none";
+  /**
+   * Cursor para pedir la siguiente tanda, o null si ya no hay más comentarios. Si hubo un error
+   * pasajero, apunta a la página que falló para que se pueda reintentar.
+   */
+  nextCursor: string | null;
+  reportedCount?: number | null;
+  /** Comentarios principales de esta tanda con respuestas que hay que pedir aparte. */
+  pendingReplies?: string[];
+  /** Cantidad de comentarios principales y de respuestas que informa Instagram en esta tanda. */
+  topLevelCount?: number;
+  expectedReplies?: number;
   error?: string;
 }
 
-export async function fetchCommentsForShortcode(
+// Margen para no empezar una página nueva cuando queda poco tiempo antes del corte del servidor.
+const PAGE_SAFETY_MS = 8_000;
+
+/**
+ * Trae una tanda de comentarios (con sus respuestas) empezando en `cursor`, hasta agotar el tiempo
+ * disponible. Si quedan más, devuelve `nextCursor` para continuar en otro pedido: así se pueden
+ * leer publicaciones con miles de comentarios sin chocar con el límite de tiempo de Vercel.
+ */
+export async function fetchCommentsChunk(
   videoUrl: string,
   shortcode: string,
-  maxComments: number,
+  cursor: string | null,
   deadlineMs: number
-): Promise<CommentFetchOutcome> {
+): Promise<CommentChunkOutcome> {
   const mediaId = shortcodeToMediaId(shortcode);
   const session = buildSession();
 
   if (session) {
     const collected: PrivateApiComment[] = [];
-    let minId: string | undefined = undefined;
+    let pageCursor = decodeCursor(cursor);
+    let reportedCount: number | null = null;
+    const pendingReplies: string[] = [];
+    let topLevelCount = 0;
+    let expectedReplies = 0;
+    const nextCursor = () => (pageCursor ? encodeCursor(pageCursor) : null);
     try {
-      while (collected.length < maxComments && Date.now() < deadlineMs) {
+      while (Date.now() + PAGE_SAFETY_MS < deadlineMs) {
         const page = await fetchCommentsPageAuthenticated(
           shortcode,
           mediaId,
           session.cookie,
           session.csrfToken,
-          minId
+          pageCursor
         );
-        collected.push(...page.comments);
-        if (!page.hasMore || !page.nextMinId) break;
-        minId = page.nextMinId;
+        reportedCount = page.reportedCount ?? reportedCount;
+        const withPreview = withPreviewReplies(page.comments);
+        collected.push(...withPreview.comments);
+        pendingReplies.push(...withPreview.pendingReplies);
+        topLevelCount += page.comments.length;
+        expectedReplies += withPreview.expectedReplies;
+        pageCursor = page.cursor;
+        if (!encodeCursor(pageCursor)) break;
       }
-
-      const withReplies = await attachReplies(shortcode, mediaId, collected, session, deadlineMs);
 
       return {
         mode: "authenticated",
-        comments: mapComments(videoUrl, shortcode, withReplies.slice(0, maxComments * 4)),
+        comments: mapComments(videoUrl, shortcode, collected),
+        nextCursor: nextCursor(),
+        reportedCount,
+        pendingReplies,
+        topLevelCount,
+        expectedReplies,
       };
     } catch (err) {
-      if (err instanceof InstagramAuthRequiredError) {
-        return { mode: "authenticated", comments: [], error: err.message };
-      }
+      const isAuth = err instanceof InstagramAuthRequiredError;
       return {
         mode: "authenticated",
-        comments: mapComments(videoUrl, shortcode, collected.slice(0, maxComments)),
+        comments: mapComments(videoUrl, shortcode, collected),
+        // Un error pasajero deja el cursor en la página que falló para reintentarla.
+        nextCursor: isAuth ? null : (nextCursor() ?? cursor),
+        reportedCount,
+        pendingReplies,
+        topLevelCount,
+        expectedReplies,
         error: err instanceof Error ? err.message : "Error desconocido al paginar comentarios.",
       };
     }
   }
 
-  const anonymous = await fetchAnonymous(shortcode);
+  // Sin sesión solo hay un intento best-effort, sin paginación.
+  const anonymous = cursor ? null : await fetchAnonymous(shortcode);
   if (anonymous && anonymous.length > 0) {
-    return { mode: "anonymous", comments: mapComments(videoUrl, shortcode, anonymous) };
+    return { mode: "anonymous", comments: mapComments(videoUrl, shortcode, anonymous), nextCursor: null };
   }
 
   return {
     mode: "none",
     comments: [],
+    nextCursor: null,
     error:
       "No se pudo leer comentarios sin sesión autenticada. Configura IG_SESSIONID (y opcionalmente IG_DS_USER_ID / IG_CSRFTOKEN) en las variables de entorno.",
   };
