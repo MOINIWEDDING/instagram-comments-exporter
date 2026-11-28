@@ -23,25 +23,59 @@ function key(): Buffer {
   return createHash("sha256").update(secret).digest();
 }
 
-export function sealSession(session: IgSession): string {
+export function canSeal(): boolean {
+  return Boolean(process.env.SESSION_SECRET || process.env.INSTAGRAM_APP_SECRET);
+}
+
+function seal(value: unknown): string {
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", key(), iv);
-  const encrypted = Buffer.concat([cipher.update(JSON.stringify(session), "utf8"), cipher.final()]);
+  const encrypted = Buffer.concat([cipher.update(JSON.stringify(value), "utf8"), cipher.final()]);
   return Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString("base64url");
 }
 
-export function openSession(value: string | undefined): IgSession | null {
+function open<T>(value: string | undefined): T | null {
   if (!value) return null;
   try {
     const raw = Buffer.from(value, "base64url");
     const decipher = createDecipheriv("aes-256-gcm", key(), raw.subarray(0, 12));
     decipher.setAuthTag(raw.subarray(12, 28));
     const json = Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString("utf8");
-    const parsed = JSON.parse(json) as IgSession;
-    return parsed.token && parsed.userId ? parsed : null;
+    return JSON.parse(json) as T;
   } catch {
     return null;
   }
+}
+
+export function sealSession(session: IgSession): string {
+  return seal(session);
+}
+
+export function openSession(value: string | undefined): IgSession | null {
+  const parsed = open<IgSession>(value);
+  return parsed?.token && parsed.userId ? parsed : null;
+}
+
+// Sesión de Instagram para leer comentarios por enlace, pegada desde la app. Tiene prioridad sobre
+// IG_SESSIONID de las variables de entorno y vive solo en el navegador de quien la pegó.
+export const SCRAPER_COOKIE = "ig_scraper_session";
+
+export interface ScraperSession {
+  sessionId: string;
+  dsUserId?: string;
+  csrfToken?: string;
+  username?: string;
+  savedAt: number;
+}
+
+export function sealScraperSession(session: ScraperSession): string {
+  return seal(session);
+}
+
+export function openScraperSession(value: string | undefined): ScraperSession | null {
+  if (!value || !canSeal()) return null;
+  const parsed = open<ScraperSession>(value);
+  return parsed?.sessionId ? parsed : null;
 }
 
 export const SESSION_COOKIE_OPTIONS = {

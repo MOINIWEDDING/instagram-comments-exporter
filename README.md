@@ -45,6 +45,14 @@ de Instagram. En cuanto detecta el login, extrae las cookies necesarias y las es
 
 En ambos casos: nunca compartas estos valores, equivalen a estar logueado en esa cuenta.
 
+### Pegar la sesión desde la app
+
+Cuando la sesión vence, no hace falta tocar Vercel: en la pestaña "Por enlace", abrí el panel
+**"Sesión de Instagram" → "Pegar sesión nueva"** y pegá el valor de `sessionid` (o la cookie
+completa `sessionid=...; ds_user_id=...; csrftoken=...`). La app la comprueba con Instagram, la
+guarda cifrada en una cookie de ese navegador y la usa antes que `IG_SESSIONID`. Para cifrarla
+necesita `SESSION_SECRET` (o `INSTAGRAM_APP_SECRET`) en las variables de entorno.
+
 ## Desarrollo local
 
 ```bash

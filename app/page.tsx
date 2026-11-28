@@ -277,6 +277,62 @@ export default function Home() {
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [selectedMedia, setSelectedMedia] = useState<string[]>([]);
 
+  // Sesión de Instagram para el modo por enlace, pegada desde la app
+  const [scraperStatus, setScraperStatus] = useState<{
+    canSave: boolean;
+    source: "browser" | "server" | "none";
+    username: string | null;
+    savedAt: number | null;
+  } | null>(null);
+  const [sessionFormOpen, setSessionFormOpen] = useState(false);
+  const [sessionRaw, setSessionRaw] = useState("");
+  const [sessionSaving, setSessionSaving] = useState(false);
+  const [sessionMessage, setSessionMessage] = useState<{ tone: "ok" | "warn" | "error"; text: string } | null>(null);
+
+  async function loadScraperStatus() {
+    try {
+      const res = await fetch("/api/ig-session");
+      setScraperStatus(await res.json());
+    } catch {
+      setScraperStatus(null);
+    }
+  }
+
+  async function saveScraperSession() {
+    setSessionSaving(true);
+    setSessionMessage(null);
+    try {
+      const res = await fetch("/api/ig-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ raw: sessionRaw }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setSessionMessage({ tone: "error", text: data.error ?? "No se pudo guardar la sesión." });
+        return;
+      }
+      setSessionRaw("");
+      setSessionFormOpen(false);
+      setSessionMessage(
+        data.warning
+          ? { tone: "warn", text: data.warning }
+          : { tone: "ok", text: `Sesión guardada${data.username ? ` (@${data.username})` : ""}. Ya podés obtener comentarios.` }
+      );
+      await loadScraperStatus();
+    } catch (err) {
+      setSessionMessage({ tone: "error", text: err instanceof Error ? err.message : "Error de red." });
+    } finally {
+      setSessionSaving(false);
+    }
+  }
+
+  async function removeScraperSession() {
+    await fetch("/api/ig-session", { method: "DELETE" });
+    setSessionMessage(null);
+    await loadScraperStatus();
+  }
+
   async function loadMedia(after: string | null) {
     setMediaLoading(true);
     setMediaError(null);
@@ -319,6 +375,7 @@ export default function Home() {
       window.history.replaceState(null, "", window.location.pathname);
     }
     void loadAccount();
+    void loadScraperStatus();
   }, []);
 
   async function handleDisconnect() {
@@ -722,10 +779,9 @@ export default function Home() {
           <IconAlertTriangle />
           <span>
             Este modo usa métodos no oficiales de Instagram, por lo que puede dejar de funcionar sin
-            aviso o requerir una sesión autenticada. Para resultados confiables, configura{" "}
-            <code>IG_SESSIONID</code> (y opcionalmente <code>IG_DS_USER_ID</code> /{" "}
-            <code>IG_CSRFTOKEN</code>) con la cookie de sesión de una cuenta tuya de Instagram. Ver{" "}
-            <code>README.md</code>.
+            aviso y necesita la cookie de sesión de una cuenta tuya de Instagram. Pegala en el panel
+            "Sesión de Instagram" de abajo, o configurá <code>IG_SESSIONID</code> en las variables de
+            entorno. Ver <code>README.md</code>.
           </span>
         </div>
       )}
@@ -747,6 +803,81 @@ export default function Home() {
               value={input}
               onChange={(e) => setInput(e.target.value)}
             />
+
+            <div className="session-panel">
+              <div className="session-row">
+                <span className={`session-dot ${scraperStatus?.source ?? "none"}`} aria-hidden="true" />
+                <span className="session-text">
+                  {!scraperStatus
+                    ? "Sesión de Instagram…"
+                    : scraperStatus.source === "browser"
+                      ? `Usando la sesión pegada en este navegador${scraperStatus.username ? ` (@${scraperStatus.username})` : ""}`
+                      : scraperStatus.source === "server"
+                        ? "Usando la sesión de Instagram configurada en el servidor"
+                        : "No hay una sesión de Instagram configurada"}
+                </span>
+                <button
+                  type="button"
+                  className="btn-secondary btn-small"
+                  onClick={() => {
+                    setSessionFormOpen((v) => !v);
+                    setSessionMessage(null);
+                  }}
+                >
+                  {sessionFormOpen ? "Cancelar" : scraperStatus?.source === "browser" ? "Cambiar sesión" : "Pegar sesión nueva"}
+                </button>
+                {scraperStatus?.source === "browser" && !sessionFormOpen && (
+                  <button type="button" className="btn-secondary btn-small" onClick={removeScraperSession}>
+                    Quitar
+                  </button>
+                )}
+              </div>
+
+              {sessionFormOpen && (
+                <div className="session-form">
+                  <label htmlFor="session-raw">Cookie de sesión de Instagram</label>
+                  <textarea
+                    id="session-raw"
+                    className="session-input"
+                    placeholder={"Pegá el valor de sessionid, o la cookie completa:\nsessionid=...; ds_user_id=...; csrftoken=..."}
+                    value={sessionRaw}
+                    onChange={(e) => setSessionRaw(e.target.value)}
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                  <p className="session-help">
+                    En una computadora, entrá a instagram.com con la cuenta → F12 → Application → Cookies →
+                    instagram.com y copiá <code>sessionid</code> (y si querés <code>ds_user_id</code> y{" "}
+                    <code>csrftoken</code>). Se guarda cifrada solo en este navegador y tiene prioridad sobre la
+                    del servidor. No cierres sesión en ese navegador: invalida la cookie.
+                  </p>
+                  {scraperStatus && !scraperStatus.canSave && (
+                    <div className="request-error">
+                      <IconAlertCircle />
+                      <span>Para guardar la sesión desde la app hay que definir SESSION_SECRET en Vercel.</span>
+                    </div>
+                  )}
+                  <div className="actions">
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={saveScraperSession}
+                      disabled={sessionSaving || !sessionRaw.trim() || scraperStatus?.canSave === false}
+                    >
+                      {sessionSaving && <span className="spinner" />}
+                      {sessionSaving ? "Comprobando…" : "Guardar sesión"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {sessionMessage && (
+                <div className={`session-message ${sessionMessage.tone}`}>
+                  {sessionMessage.tone === "error" ? <IconAlertCircle /> : sessionMessage.tone === "warn" ? <IconAlertTriangle /> : <IconUserCircle />}
+                  <span>{sessionMessage.text}</span>
+                </div>
+              )}
+            </div>
           </>
         ) : (
           <div className="account-panel">
@@ -1167,6 +1298,20 @@ export default function Home() {
                 <div className="result-error">
                   <IconAlertCircle />
                   <span>{result.error}</span>
+                  {result.mode !== "account" && /sesión|IG_SESSIONID/i.test(result.error) && (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-small result-error-action"
+                      onClick={() => {
+                        setSource("links");
+                        setSessionFormOpen(true);
+                        setSessionMessage(null);
+                        window.scrollTo({ top: 0, behavior: "smooth" });
+                      }}
+                    >
+                      Pegar sesión nueva
+                    </button>
+                  )}
                 </div>
               )}
               {(() => {

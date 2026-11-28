@@ -45,11 +45,52 @@ function cleanCookieValue(raw: string | undefined, name: string): string | undef
   return value || undefined;
 }
 
-function buildSession(): { cookie: string; csrfToken: string } | null {
-  const sessionId = cleanCookieValue(process.env.IG_SESSIONID, "sessionid");
+/** Valores de cookie de una sesión de Instagram (pegada en la app o tomada de las variables). */
+export interface SessionCookies {
+  sessionId?: string;
+  dsUserId?: string;
+  csrfToken?: string;
+}
+
+/**
+ * Interpreta lo que pega el usuario: solo el valor de sessionid, o la cookie completa
+ * ("sessionid=...; ds_user_id=...; csrftoken=..."), tal como la copia el navegador.
+ */
+export function parseSessionInput(input: SessionCookies & { raw?: string }): SessionCookies {
+  const fromRaw: SessionCookies = {};
+  const raw = input.raw?.trim() ?? "";
+  if (raw.includes("=")) {
+    for (const part of raw.split(/[;\n]/)) {
+      const [name, ...rest] = part.split("=");
+      const value = rest.join("=");
+      const key = name.trim().toLowerCase();
+      if (key === "sessionid") fromRaw.sessionId = value;
+      else if (key === "ds_user_id") fromRaw.dsUserId = value;
+      else if (key === "csrftoken") fromRaw.csrfToken = value;
+    }
+  } else if (raw) {
+    fromRaw.sessionId = raw;
+  }
+  return {
+    sessionId: cleanCookieValue(input.sessionId || fromRaw.sessionId, "sessionid"),
+    dsUserId: cleanCookieValue(input.dsUserId || fromRaw.dsUserId, "ds_user_id"),
+    csrfToken: cleanCookieValue(input.csrfToken || fromRaw.csrfToken, "csrftoken"),
+  };
+}
+
+/** La sesión pegada en la app tiene prioridad; si no hay, se usan las variables de entorno. */
+function buildSession(override?: SessionCookies | null): { cookie: string; csrfToken: string } | null {
+  const sessionId = override?.sessionId
+    ? cleanCookieValue(override.sessionId, "sessionid")
+    : cleanCookieValue(process.env.IG_SESSIONID, "sessionid");
   if (!sessionId) return null;
-  const dsUserId = cleanCookieValue(process.env.IG_DS_USER_ID, "ds_user_id");
-  const csrfToken = cleanCookieValue(process.env.IG_CSRFTOKEN, "csrftoken") ?? "missing";
+  const dsUserId = override?.sessionId
+    ? cleanCookieValue(override.dsUserId, "ds_user_id")
+    : cleanCookieValue(process.env.IG_DS_USER_ID, "ds_user_id");
+  const csrfToken =
+    (override?.sessionId
+      ? cleanCookieValue(override.csrfToken, "csrftoken")
+      : cleanCookieValue(process.env.IG_CSRFTOKEN, "csrftoken")) ?? "missing";
   const parts = [`sessionid=${sessionId}`];
   if (dsUserId) parts.push(`ds_user_id=${dsUserId}`);
   parts.push(`csrftoken=${csrfToken}`);
@@ -296,9 +337,10 @@ export async function fetchRepliesForParents(
   videoUrl: string,
   shortcode: string,
   parentIds: string[],
-  deadlineMs: number
+  deadlineMs: number,
+  sessionOverride?: SessionCookies | null
 ): Promise<RepliesOutcome> {
-  const session = buildSession();
+  const session = buildSession(sessionOverride);
   if (!session) {
     return { comments: [], unfinished: [], skipped: [], error: "Falta IG_SESSIONID para leer respuestas." };
   }
@@ -424,10 +466,11 @@ export async function fetchCommentsChunk(
   videoUrl: string,
   shortcode: string,
   cursor: string | null,
-  deadlineMs: number
+  deadlineMs: number,
+  sessionOverride?: SessionCookies | null
 ): Promise<CommentChunkOutcome> {
   const mediaId = shortcodeToMediaId(shortcode);
-  const session = buildSession();
+  const session = buildSession(sessionOverride);
 
   if (session) {
     const collected: PrivateApiComment[] = [];
@@ -509,4 +552,29 @@ function mapComments(videoUrl: string, shortcode: string, raw: PrivateApiComment
       timestamp: c.created_at ?? null,
       likeCount: c.comment_like_count ?? null,
     }));
+}
+
+export type SessionCheck =
+  | { status: "valid"; username: string | null }
+  | { status: "invalid"; reason: string }
+  | { status: "unknown"; reason: string };
+
+/**
+ * Comprueba si Instagram acepta una sesión, pidiendo los datos de la cuenta. "unknown" si no se
+ * pudo comprobar (por ejemplo, Instagram cortó la conexión desde el servidor).
+ */
+export async function checkSession(cookies: SessionCookies): Promise<SessionCheck> {
+  const session = buildSession(cookies);
+  if (!session) return { status: "invalid", reason: "Falta el valor de sessionid." };
+  const uid = cookies.dsUserId ?? cookies.sessionId?.match(/^(\d+)%3A/i)?.[1] ?? cookies.sessionId?.match(/^(\d+):/)?.[1];
+  try {
+    const url = uid
+      ? `https://www.instagram.com/api/v1/users/${uid}/info/`
+      : "https://www.instagram.com/api/v1/accounts/current_user/?edit=true";
+    const data = await igApiFetch(url, "", session.cookie, session.csrfToken);
+    return { status: "valid", username: data?.user?.username ?? null };
+  } catch (err) {
+    if (err instanceof InstagramAuthRequiredError) return { status: "invalid", reason: err.message };
+    return { status: "unknown", reason: err instanceof Error ? err.message : "Error desconocido." };
+  }
 }

@@ -1349,3 +1349,111 @@ a.btn-link svg {
     display: none;
   }
 }
+
+/* Sesión de Instagram pegada desde la app (modo por enlace) */
+
+.session-panel {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.session-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.session-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-faint);
+}
+
+.session-dot.browser,
+.session-dot.server {
+  background: var(--success);
+}
+
+.session-dot.none {
+  background: var(--danger);
+}
+
+.session-text {
+  flex: 1;
+  min-width: 180px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.session-form label {
+  display: block;
+  margin-bottom: 6px;
+}
+
+textarea.session-input {
+  min-height: 72px;
+  font-size: 12.5px;
+}
+
+.session-help {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.session-help code {
+  font-size: 11.5px;
+  background: var(--surface);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+.session-form .actions {
+  margin-top: 10px;
+}
+
+.session-message {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  border-radius: var(--radius-sm);
+  padding: 9px 11px;
+}
+
+.session-message svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.session-message.ok {
+  color: var(--success);
+  background: var(--success-bg);
+}
+
+.session-message.warn {
+  color: var(--warn-text);
+  background: var(--warn-bg);
+}
+
+.session-message.error {
+  color: var(--danger);
+  background: var(--danger-bg);
+}
+
+.result-error-action {
+  margin-left: auto;
+  flex-shrink: 0;
+}
