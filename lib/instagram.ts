@@ -124,6 +124,9 @@ async function igApiFetch(
         headers: igHeaders(shortcode, cookie, csrfToken),
         cache: "no-store",
         signal: AbortSignal.timeout(12_000),
+        // Sin seguir redirecciones: si la sesión no sirve, Instagram redirige al login o a una
+        // verificación, y seguirlas termina en un bucle ("redirect count exceeded").
+        redirect: "manual",
       });
       networkError = null;
     } catch (err) {
@@ -135,6 +138,18 @@ async function igApiFetch(
     if (res.status !== 429 && res.status < 500) break;
   }
   if (!res) throw new Error(describeNetworkError(networkError));
+
+  if (res.status >= 300 && res.status < 400) {
+    const location = res.headers.get("location") ?? "";
+    if (/challenge|checkpoint/i.test(location)) {
+      throw new InstagramAuthRequiredError(
+        "Instagram pide verificar la cuenta de la sesión configurada (verificación de seguridad). Abrí Instagram con esa cuenta, completá la verificación y después generá una sesión nueva con 'npm run get-session'."
+      );
+    }
+    throw new InstagramAuthRequiredError(
+      "Instagram ya no acepta la sesión configurada (IG_SESSIONID vencida o cerrada): redirige al inicio de sesión. Generá una sesión nueva con 'npm run get-session' y actualizá las variables en Vercel."
+    );
+  }
 
   if (res.status === 401 || res.status === 403) {
     throw new InstagramAuthRequiredError(
